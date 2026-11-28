@@ -12,6 +12,16 @@ on:
         required: false
         default: "Win10_Debloated.iso"
         type: string
+      include_chrome:
+        description: "Sertakan installer Chrome (otomatis terpasang saat pertama login)"
+        required: false
+        default: true
+        type: boolean
+      download_drivers:
+        description: "Unduh driver servis HP (ADB, Samsung USB, dll) otomatis"
+        required: false
+        default: true
+        type: boolean
 
 jobs:
   build:
@@ -27,6 +37,12 @@ jobs:
           Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2243390" -OutFile "adksetup.exe"
           Start-Process -FilePath ".\adksetup.exe" -ArgumentList "/quiet","/features","OptionId.DeploymentTools","/norestart" -Wait
           echo "ADK_OSCDIMG=C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Download service drivers (ADB, Samsung, dll)
+        if: ${{ inputs.download_drivers }}
+        shell: pwsh
+        run: |
+          .\scripts\Download-Drivers.ps1 -OutDir "$PWD\drivers\downloaded"
 
       - name: Download source Windows ISO
         shell: pwsh
@@ -44,9 +60,8 @@ jobs:
           Write-Host "ISO mounted at $($driveLetter):\"
           Copy-Item -Path "$($driveLetter):\*" -Destination "C:\work\extract\" -Recurse -Force
           Dismount-DiskImage -ImagePath "C:\work\src\win10.iso"
-          # install.esd/wim could be read-only after copy
-          attrib -r "C:\work\extract\sources\install.wim" -ErrorAction SilentlyContinue
-          attrib -r "C:\work\extract\sources\install.esd" -ErrorAction SilentlyContinue
+          attrib -r "C:\work\extract\sources\install.wim" 2>$null
+          attrib -r "C:\work\extract\sources\install.esd" 2>$null
 
       - name: Convert install.esd to install.wim (if needed)
         shell: pwsh
@@ -69,6 +84,15 @@ jobs:
         shell: pwsh
         run: |
           .\scripts\Debloat-Image.ps1 -MountDir "C:\work\mount"
+
+      - name: Add Chrome installer and first-login setup
+        if: ${{ inputs.include_chrome }}
+        shell: pwsh
+        run: |
+          $setupDir = "C:\work\mount\Windows\Setup\Scripts"
+          New-Item -ItemType Directory -Path $setupDir -Force | Out-Null
+          Invoke-WebRequest -Uri "https://dl.google.com/chrome/install/ChromeStandaloneSetup64.exe" -OutFile "$setupDir\ChromeSetup.exe"
+          Copy-Item ".\scripts\SetupComplete.cmd" "$setupDir\SetupComplete.cmd" -Force
 
       - name: Commit and unmount install.wim
         shell: pwsh
