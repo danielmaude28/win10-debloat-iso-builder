@@ -1,0 +1,92 @@
+name: Build Debloated Windows 10 ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      iso_url:
+        description: "Direct download URL to the original Windows 10 ISO (harus link langsung .iso)"
+        required: true
+        type: string
+      iso_filename:
+        description: "Nama file ISO hasil (output)"
+        required: false
+        default: "Win10_Debloated.iso"
+        type: string
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Download Windows ADK (for oscdimg)
+        shell: pwsh
+        run: |
+          Write-Host "Downloading Windows ADK installer..."
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/?linkid=2243390" -OutFile "adksetup.exe"
+          Start-Process -FilePath ".\adksetup.exe" -ArgumentList "/quiet","/features","OptionId.DeploymentTools","/norestart" -Wait
+          echo "ADK_OSCDIMG=C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Download source Windows ISO
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "C:\work\src" -Force | Out-Null
+          Write-Host "Downloading ISO from ${{ inputs.iso_url }} ..."
+          Invoke-WebRequest -Uri "${{ inputs.iso_url }}" -OutFile "C:\work\src\win10.iso"
+
+      - name: Mount source ISO and copy contents
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "C:\work\extract" -Force | Out-Null
+          $mount = Mount-DiskImage -ImagePath "C:\work\src\win10.iso" -PassThru
+          $driveLetter = ($mount | Get-Volume).DriveLetter
+          Write-Host "ISO mounted at $($driveLetter):\"
+          Copy-Item -Path "$($driveLetter):\*" -Destination "C:\work\extract\" -Recurse -Force
+          Dismount-DiskImage -ImagePath "C:\work\src\win10.iso"
+          # install.esd/wim could be read-only after copy
+          attrib -r "C:\work\extract\sources\install.wim" -ErrorAction SilentlyContinue
+          attrib -r "C:\work\extract\sources\install.esd" -ErrorAction SilentlyContinue
+
+      - name: Convert install.esd to install.wim (if needed)
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\work\extract\sources\install.esd") {
+            Write-Host "install.esd found, converting index 1 to install.wim..."
+            dism /Export-Image /SourceImageFile:"C:\work\extract\sources\install.esd" /SourceIndex:1 /DestinationImageFile:"C:\work\extract\sources\install.wim" /Compress:max /CheckIntegrity
+            Remove-Item "C:\work\extract\sources\install.esd" -Force
+          } else {
+            Write-Host "install.wim already present, skip convert."
+          }
+
+      - name: Mount install.wim (index 1)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "C:\work\mount" -Force | Out-Null
+          dism /Mount-Wim /WimFile:"C:\work\extract\sources\install.wim" /Index:1 /MountDir:"C:\work\mount"
+
+      - name: Run debloat script (offline image)
+        shell: pwsh
+        run: |
+          .\scripts\Debloat-Image.ps1 -MountDir "C:\work\mount"
+
+      - name: Commit and unmount install.wim
+        shell: pwsh
+        run: |
+          dism /Unmount-Wim /MountDir:"C:\work\mount" /Commit
+
+      - name: Repack ISO with oscdimg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "C:\work\out" -Force | Out-Null
+          $oscdimg = "$env:ADK_OSCDIMG\oscdimg.exe"
+          $bootData = "$env:ADK_OSCDIMG\etfsboot.com"
+          $efiData = "$env:ADK_OSCDIMG\efisys.bin"
+          $outIso = "C:\work\out\${{ inputs.iso_filename }}"
+          & "$oscdimg" -m -o -u2 -udfver102 -bootdata:2#p0,e,b"$bootData"#pEF,e,b"$efiData" "C:\work\extract" "$outIso"
+
+      - name: Upload ISO as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: debloated-iso
+          path: C:\work\out\*.iso
